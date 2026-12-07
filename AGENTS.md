@@ -8,21 +8,30 @@ breaks one cannot be merged.
 ## What pushbench is
 
 A CLI that sends test push notifications from templates: one FCM v1 `message`
-per template (`src/template.rs`), rendered for APNs, the iOS Simulator and FCM
-(`src/render.rs`), checked against platform rules (`src/lint.rs`) and sent
-through `xcrun simctl push`, FCM HTTP v1 or APNs (`src/send.rs`). Targets and
-settings come from `pushbench.toml` and `pushbench.local.toml`
-(`src/config.rs`); error codes are explained from one table
-(`src/explain.rs`); simulator and adb helpers are in `src/device.rs`; the
-commands are in `src/main.rs`.
+per template, rendered for APNs, the iOS Simulator and FCM, checked against
+platform rules and sent through `xcrun simctl push`, FCM HTTP v1 or APNs.
+
+The source is layered. A folder may use the ones above it, never the ones
+below:
+
+| Folder | Holds | I/O |
+|---|---|---|
+| `src/core/` | `template.rs` (placeholders), `render.rs` (one message for each way of delivering it), `lint.rs`, `explain.rs` (the error table), `target.rs` (target schemes, token masking), `config.rs` (merging the two config files, resolving targets) | none |
+| `src/infra/` | `config_file.rs` and `templates.rs` (reading files), `history.rs`, `device.rs` (`simctl`, `adb`), `send.rs` (HTTPS to Google and Apple, and the allowed hosts) | reads, writes, runs, sends |
+| `src/cli/` | arguments (`mod.rs`), one file per group of commands, `output.rs` | through `infra/`; prints |
+
+`tests/architecture.rs` checks that `core/` does no I/O, that only
+`infra/send.rs` uses the network and only `infra/device.rs` runs programs,
+that `infra/` does not print, and that `cli/` reaches files through `infra/`.
 
 Read before you touch:
 
-- rendering or lint: "What each platform gets" in README.md, and the tests in
-  `src/render.rs` and `src/lint.rs`.
-- sending: `tests/cli.rs`, which runs the binary against a local server
-  standing in for Google and Apple.
-- anything with credentials: SECURITY.md.
+- rendering or lint: "What it does" in README.md, and the tests in
+  `src/core/render.rs` and `src/core/lint.rs`.
+- sending: `tests/cli.rs` and `tests/hardening.rs`, which run the binary
+  against a local server (`tests/support/`) standing in for Google and Apple.
+- anything with credentials, tokens or paths: SECURITY.md and
+  `tests/hardening.rs`.
 
 ## Commands
 
@@ -36,7 +45,8 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
 
-Run one test while iterating: `cargo test --locked live_activities`. See what a
+Run one test while iterating: `cargo test --locked live_activities`, or one
+file: `cargo test --locked --test hardening`. See what a
 template becomes without sending: `cargo run -- render <template> --for apns`.
 
 ## Stop and ask the human
@@ -66,17 +76,25 @@ Stop and ask the person you work for to provide them:
 - No panics outside tests: return an error. `unwrap` and `expect` belong in
   tests only.
 - Errors say what to do next, in plain words.
-- Keep data in tables (`TOPIC_SUFFIX`, the error table) rather than repeated
-  branches, and reuse the one rendering path for every target.
+- Keep data in tables (`TOPIC_SUFFIX`, the error table, `ALLOWED_HOSTS`)
+  rather than repeated branches, and reuse the one rendering path for every
+  target.
+- New logic that needs no I/O goes in `src/core/`; it takes what it needs
+  (environment lookups, the home folder) as arguments.
 - Comments are sparse: only where the code is not self-evident. Do not add
   comments or doc comments to code you did not change.
 
 ## Security
 
-- Never print, log or store a credential, OAuth token or device token. The
-  history keeps target names and masks inline tokens (`history::mask`).
-- Never send a credential to any host but Google's and Apple's push and sign-in
-  endpoints (the `PUSHBENCH_*_URL` overrides exist for tests).
+- Never print, log or store a credential, OAuth token or device token. Mask
+  inline tokens with `core::target::mask` in every message, including
+  errors and `--dry-run`. Never quote a line of `pushbench.local.toml`.
+- Never send a credential to any host but Google's and Apple's push and
+  sign-in endpoints. Every request goes through `post()` in
+  `src/infra/send.rs`, which checks `ALLOWED_HOSTS`; the `PUSHBENCH_*_URL`
+  overrides accept only this machine and exist for tests.
+- Files that hold tokens or history are created readable by the user only.
+- Paths in reports are relative to the project, or start with `~`.
 - No telemetry, no network calls a command does not need.
 
 ## Tests (checked)

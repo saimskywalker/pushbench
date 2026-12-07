@@ -65,10 +65,13 @@ Using AI tools is fine; please just be open about it.
 
 ## What a good change looks like
 
-A test that pins the behaviour down. Rendering and lint rules have unit tests
-next to the code; anything that talks to Google or Apple is tested in
-`tests/cli.rs`, which runs the binary against a local server and checks the
-exact request. For a bug fix, the test fails without the fix.
+A test that pins the behaviour down. Pure logic lives in `src/core/` and has
+unit tests next to the code; files, history, `simctl`, `adb` and HTTPS live in
+`src/infra/`; the commands and what they print live in `src/cli/`. Anything
+that talks to Google or Apple is tested in `tests/cli.rs` or
+`tests/hardening.rs`, which run the binary against a local server and check
+the exact request. `tests/architecture.rs` keeps the layers apart. For a bug
+fix, the test fails without the fix.
 
 ## Things to be careful with
 
