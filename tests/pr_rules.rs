@@ -3,6 +3,7 @@
 //! workflow command.
 
 use std::path::Path;
+#[cfg(unix)]
 use std::process::Command;
 
 fn workflow() -> Option<String> {
@@ -43,6 +44,7 @@ fn pr_controlled_text_is_printed_with_workflow_commands_stopped() {
 }
 
 /// The `run:` script of the step whose name starts with `name`.
+#[cfg(unix)]
 fn step_script(workflow: &str, name: &str) -> String {
     let mut lines = workflow
         .lines()
@@ -73,8 +75,13 @@ fn the_suppression_step_shows_a_crafted_file_name_without_running_it() {
     assert!(script.contains("stop-commands"), "{script}");
     let dir = std::env::temp_dir().join(format!("pushbench-pr-rules-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
+    // Built at run time, so this file's own diff does not trip the step it tests.
+    let suppressed = format!(
+        "@@ -1 +1 @@\n+#[{}(dead_code)] // ::error title=Fake::from a diff line",
+        "allow"
+    );
     let files = serde_json::json!([
-        { "filename": "src/a.rs", "patch": "@@ -1 +1 @@\n+#[allow(dead_code)] // ::error title=Fake::from a diff line" },
+        { "filename": "src/a.rs", "patch": suppressed },
         { "filename": "::error title=Fake::x/clippy.toml", "patch": "" },
         { "filename": "rustfmt.toml" }
     ]);

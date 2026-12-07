@@ -6,7 +6,9 @@ mod support;
 use serde_json::json;
 use std::net::TcpListener;
 use std::path::Path;
-use support::{openssl_p8, pushbench, serve, uuid_like, workdir};
+#[cfg(unix)]
+use support::uuid_like;
+use support::{openssl_p8, pushbench, serve, workdir};
 
 const TOKEN: &str = "0123456789abcdef0123456789abcdefSECRETTAIL";
 
