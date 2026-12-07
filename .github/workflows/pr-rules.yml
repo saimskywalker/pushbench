@@ -58,13 +58,18 @@ jobs:
               elif ($f | test("(^|/)Cargo\\.toml$")) then "=\\s*[\"\u0027]allow[\"\u0027]" else empty end) as $re
             | .patch | split("\n")[] | select(startswith("+") and test($re))
             | "\($f): \(.)"' "$RUNNER_TEMP/files.json")"
-          changed="$(jq -r '.[].filename | select(test("(^|/)\\.?(clippy|rustfmt)\\.toml$"))' "$RUNNER_TEMP/files.json")"
+          changed="$(jq -r '.[].filename | select(test("(^|/)\\.?(clippy|rustfmt)\\.toml$")) | "\(.) is changed"' "$RUNNER_TEMP/files.json")"
           if [ -n "$changed" ]; then
-            hits="${hits}"$'\n'"$changed is changed"
+            hits="${hits}"$'\n'"$changed"
           fi
           if [ -n "${hits//[[:space:]]/}" ]; then
-            echo "::error title=Lint suppression::Fix the finding instead of silencing it:"
-            echo "$hits"
+            echo "::error title=Lint suppression::Fix the finding instead of silencing it. The lines are listed in the log."
+            # File names and lines come from the PR. Stop workflow commands while
+            # printing them, so a name like "::error::x" is shown, not run.
+            token="$(openssl rand -hex 16)"
+            echo "::stop-commands::$token"
+            printf '%s\n' "$hits"
+            echo "::$token::"
             exit 1
           fi
 

@@ -1,6 +1,6 @@
 //! Checks a rendered message against what FCM, APNs and the devices accept.
 
-use crate::render;
+use crate::core::render;
 use serde::Serialize;
 use serde_json::Value;
 
