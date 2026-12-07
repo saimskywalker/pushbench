@@ -1,19 +1,38 @@
-//! Delivery through `xcrun simctl push`, FCM HTTP v1 and APNs.
+//! Delivery through `xcrun simctl push`, FCM HTTP v1 and APNs. The only module that
+//! opens network connections.
 
-use crate::config::{Kind, Target};
-use crate::device;
-use crate::explain::{Explanation, explain};
-use crate::render::{self, FcmTo};
+use crate::core::config::home_relative;
+use crate::core::explain::{Explanation, explain};
+use crate::core::render::{self, FcmTo};
+use crate::core::target::{Kind, Target, mask_token};
+use crate::infra::device;
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
-use reqwest::blocking::Client;
+use reqwest::blocking::{Client, RequestBuilder};
+use reqwest::redirect::Policy;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const FCM_SCOPE: &str = "https://www.googleapis.com/auth/firebase.messaging";
 const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
+const FCM_URL: &str = "https://fcm.googleapis.com";
+
+/// The only hosts that get a credential, a token or a payload.
+const ALLOWED_HOSTS: &[&str] = &[
+    "fcm.googleapis.com",
+    "oauth2.googleapis.com",
+    "api.push.apple.com",
+    "api.sandbox.push.apple.com",
+];
+
+/// Overrides for tests, which stand in a local server for Google and Apple.
+const URL_OVERRIDES: &[&str] = &[
+    "PUSHBENCH_FCM_URL",
+    "PUSHBENCH_APNS_URL",
+    "PUSHBENCH_GOOGLE_TOKEN_URL",
+];
 
 #[derive(Debug, Serialize)]
 pub struct Outcome {
@@ -85,6 +104,44 @@ fn env_or(name: &str, default: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| default.to_string())
 }
 
+/// Refuses any URL but HTTPS to one of `ALLOWED_HOSTS`, or a server on this machine.
+pub fn check_endpoint(url: &str) -> Result<(), String> {
+    let parsed = reqwest::Url::parse(url).map_err(|e| format!("`{url}` is not a URL: {e}"))?;
+    let host = parsed.host_str().unwrap_or_default();
+    let loopback = host.eq_ignore_ascii_case("localhost")
+        || host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    let known = parsed.scheme() == "https" && ALLOWED_HOSTS.contains(&host);
+    if known || (loopback && matches!(parsed.scheme(), "http" | "https")) {
+        Ok(())
+    } else {
+        Err(format!(
+            "refusing to send to `{}://{host}`: pushbench sends credentials and tokens only to Google's and Apple's servers ({}), or to this machine for tests",
+            parsed.scheme(),
+            ALLOWED_HOSTS.join(", ")
+        ))
+    }
+}
+
+/// A POST request, if `url` passes `check_endpoint`.
+fn post(http: &Client, url: &str) -> Result<RequestBuilder, String> {
+    check_endpoint(url)?;
+    Ok(http.post(url))
+}
+
+/// An HTTP error without the URL, which holds the device token for APNs.
+fn net_error(what: &str, e: reqwest::Error) -> String {
+    format!("{what}: {}", e.without_url())
+}
+
+/// `path` for messages, with the home folder written as `~`.
+fn shown(path: &Path) -> String {
+    home_relative(path, dirs::home_dir().as_deref())
+}
+
 fn need<'a>(value: &'a Option<String>, what: &str, target: &Target) -> Result<&'a str, String> {
     value.as_deref().filter(|v| !v.is_empty()).ok_or_else(|| {
         format!(
@@ -110,10 +167,15 @@ pub fn adc_path() -> PathBuf {
 
 impl Sender {
     pub fn new(dry_run: bool, validate_only: bool) -> Result<Self, String> {
-        let http = Client::builder()
+        let mut builder = Client::builder()
             .user_agent(concat!("pushbench/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .map_err(|e| format!("HTTP client: {e}"))?;
+            // a redirect would replay the body, with its token or refresh token, elsewhere
+            .redirect(Policy::none());
+        if URL_OVERRIDES.iter().any(|v| std::env::var_os(v).is_some()) {
+            // the local test server gets plain HTTP: keep it away from HTTP_PROXY
+            builder = builder.no_proxy();
+        }
+        let http = builder.build().map_err(|e| format!("HTTP client: {e}"))?;
         Ok(Self {
             http,
             google: HashMap::new(),
@@ -160,29 +222,35 @@ impl Sender {
     }
 
     fn fcm(&mut self, target: &Target, to: &FcmTo, message: &Value) -> Result<Outcome, String> {
-        let body = render::fcm(message, to, self.validate_only);
-        let base = env_or("PUSHBENCH_FCM_URL", "https://fcm.googleapis.com");
+        let base = env_or("PUSHBENCH_FCM_URL", FCM_URL);
         let mut out = Outcome::new(target, "fcm");
         if self.dry_run {
+            let shown_to = match to {
+                FcmTo::Token(t) => FcmTo::Token(mask_token(t)),
+                other => other.clone(),
+            };
+            let body = render::fcm(message, &shown_to, self.validate_only);
             let project = target.project.as_deref().unwrap_or("<project>");
             out.request = Some(
                 json!({ "url": format!("{base}/v1/projects/{project}/messages:send"), "body": body }),
             );
             return Ok(out);
         }
+        let body = render::fcm(message, to, self.validate_only);
         let auth = self.google_auth(target)?;
         let project = target.project.clone().or(auth.project.clone()).ok_or_else(|| {
             format!("target `{}` needs `project` under [fcm]: the Firebase project id the app is registered in", target.name)
         })?;
-        let mut req = self
-            .http
-            .post(format!("{base}/v1/projects/{project}/messages:send"))
-            .bearer_auth(&auth.token)
-            .json(&body);
+        let mut req = post(
+            &self.http,
+            &format!("{base}/v1/projects/{project}/messages:send"),
+        )?
+        .bearer_auth(&auth.token)
+        .json(&body);
         if auth.user {
             req = req.header("x-goog-user-project", &project);
         }
-        let resp = req.send().map_err(|e| format!("FCM: {e}"))?;
+        let resp = req.send().map_err(|e| net_error("FCM", e))?;
         let status = resp.status().as_u16();
         let v: Value = resp.json().unwrap_or(Value::Null);
         if (200..300).contains(&status) {
@@ -234,11 +302,8 @@ impl Sender {
                 ));
             }
         };
-        let url = format!(
-            "{}/3/device/{}",
-            env_or("PUSHBENCH_APNS_URL", host),
-            target.address
-        );
+        let base = env_or("PUSHBENCH_APNS_URL", host);
+        let url = format!("{base}/3/device/{}", target.address);
         let mut out = Outcome::new(target, "apns");
         if self.dry_run {
             let headers: serde_json::Map<String, Value> = push
@@ -246,7 +311,9 @@ impl Sender {
                 .iter()
                 .map(|(k, v)| (k.clone(), v.clone().into()))
                 .collect();
-            out.request = Some(json!({ "url": url, "headers": headers, "payload": push.payload }));
+            let shown_url = format!("{base}/3/device/{}", mask_token(&target.address));
+            out.request =
+                Some(json!({ "url": shown_url, "headers": headers, "payload": push.payload }));
             return Ok(out);
         }
         let jwt = apns_jwt(
@@ -254,15 +321,13 @@ impl Sender {
             need(&target.key_id, "key_id", target)?,
             need(&target.team_id, "team_id", target)?,
         )?;
-        let mut req = self
-            .http
-            .post(&url)
+        let mut req = post(&self.http, &url)?
             .header("authorization", format!("bearer {jwt}"))
             .json(&push.payload);
         for (k, v) in &push.headers {
             req = req.header(k, v);
         }
-        let resp = req.send().map_err(|e| format!("APNs: {e}"))?;
+        let resp = req.send().map_err(|e| net_error("APNs", e))?;
         let status = resp.status().as_u16();
         let id = resp
             .headers()
@@ -281,15 +346,13 @@ impl Sender {
 }
 
 /// An OAuth access token for FCM from a service account key or `gcloud` user credentials.
-fn google_token(http: &Client, path: &PathBuf) -> Result<GoogleAuth, String> {
+fn google_token(http: &Client, path: &Path) -> Result<GoogleAuth, String> {
+    let file = shown(path);
     let text = std::fs::read_to_string(path).map_err(|e| {
-        format!("{}: {e}. Run `gcloud auth application-default login`, or set `credentials` to a service account key", path.display())
+        format!("{file}: {e}. Run `gcloud auth application-default login`, or set `credentials` to a service account key")
     })?;
-    let c: Value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
-    let field = |k: &str| {
-        c[k].as_str()
-            .ok_or_else(|| format!("{}: no `{k}`", path.display()))
-    };
+    let c: Value = serde_json::from_str(&text).map_err(|e| format!("{file}: {e}"))?;
+    let field = |k: &str| c[k].as_str().ok_or_else(|| format!("{file}: no `{k}`"));
     let (url, form, user) = match c["type"].as_str() {
         Some("service_account") => {
             let token_uri = c["token_uri"]
@@ -299,7 +362,7 @@ fn google_token(http: &Client, path: &PathBuf) -> Result<GoogleAuth, String> {
             let iat = now();
             let claims = json!({ "iss": field("client_email")?, "scope": FCM_SCOPE, "aud": token_uri, "iat": iat, "exp": iat + 3600 });
             let key = EncodingKey::from_rsa_pem(field("private_key")?.as_bytes())
-                .map_err(|e| format!("{}: private_key: {e}", path.display()))?;
+                .map_err(|e| format!("{file}: private_key: {e}"))?;
             let jwt = jsonwebtoken::encode(&Header::new(Algorithm::RS256), &claims, &key)
                 .map_err(|e| e.to_string())?;
             (
@@ -326,20 +389,19 @@ fn google_token(http: &Client, path: &PathBuf) -> Result<GoogleAuth, String> {
         ),
         other => {
             return Err(format!(
-                "{}: credentials of type {other:?} are not supported; use a service account key or gcloud user credentials",
-                path.display()
+                "{file}: credentials of type {other:?} are not supported; use a service account key or gcloud user credentials"
             ));
         }
     };
-    let resp = http
-        .post(&url)
+    let resp = post(http, &url)
+        .map_err(|e| format!("{file}: {e}"))?
         .form(&form)
         .send()
-        .map_err(|e| format!("Google sign-in: {e}"))?;
-    let v: Value = resp.json().map_err(|e| format!("Google sign-in: {e}"))?;
+        .map_err(|e| net_error("Google sign-in", e))?;
+    let v: Value = resp.json().unwrap_or(Value::Null);
     let token = v["access_token"].as_str().ok_or_else(|| {
         let why = v["error_description"].as_str().or(v["error"].as_str()).unwrap_or("no access token");
-        format!("Google sign-in failed ({}): {why}. For gcloud credentials, run `gcloud auth application-default login` again", path.display())
+        format!("Google sign-in failed ({file}): {why}. For gcloud credentials, run `gcloud auth application-default login` again")
     })?;
     let project = c["project_id"]
         .as_str()
@@ -354,9 +416,10 @@ fn google_token(http: &Client, path: &PathBuf) -> Result<GoogleAuth, String> {
 
 /// The provider token APNs expects: an ES256 JWT signed with the `.p8` key.
 pub fn apns_jwt(key_path: &str, key_id: &str, team_id: &str) -> Result<String, String> {
-    let pem = std::fs::read(key_path).map_err(|e| format!("{key_path}: {e}"))?;
-    let key = EncodingKey::from_ec_pem(&pem)
-        .map_err(|e| format!("{key_path}: not an APNs .p8 key ({e})"))?;
+    let file = shown(Path::new(key_path));
+    let pem = std::fs::read(key_path).map_err(|e| format!("{file}: {e}"))?;
+    let key =
+        EncodingKey::from_ec_pem(&pem).map_err(|e| format!("{file}: not an APNs .p8 key ({e})"))?;
     let mut header = Header::new(Algorithm::ES256);
     header.kid = Some(key_id.to_string());
     jsonwebtoken::encode(&header, &json!({ "iss": team_id, "iat": now() }), &key)
@@ -364,7 +427,7 @@ pub fn apns_jwt(key_path: &str, key_id: &str, team_id: &str) -> Result<String, S
 }
 
 /// Checks that credentials can be loaded and, for FCM, exchanged for a token.
-pub fn check_google(path: &PathBuf) -> Result<String, String> {
+pub fn check_google(path: &Path) -> Result<String, String> {
     let auth = google_token(&Sender::new(false, false)?.http, path)?;
     Ok(match auth.project {
         Some(p) => format!(
@@ -377,4 +440,34 @@ pub fn check_google(path: &PathBuf) -> Result<String, String> {
         ),
         None => "signed in".into(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sends_only_to_google_apple_or_this_machine() {
+        for ok in [
+            "https://fcm.googleapis.com/v1/projects/p/messages:send",
+            "https://oauth2.googleapis.com/token",
+            "https://api.push.apple.com/3/device/x",
+            "https://api.sandbox.push.apple.com/3/device/x",
+            "http://127.0.0.1:8080/token",
+            "http://localhost:1/x",
+            "http://[::1]:9/x",
+        ] {
+            assert!(check_endpoint(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "http://fcm.googleapis.com/v1",
+            "https://example.com/token",
+            "https://fcm.googleapis.com.example.com/v1",
+            "http://127.0.0.1@example.com/x",
+            "ftp://127.0.0.1/x",
+            "not a url",
+        ] {
+            assert!(check_endpoint(bad).is_err(), "{bad}");
+        }
+    }
 }

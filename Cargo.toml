@@ -1,6 +1,6 @@
 [package]
 name = "pushbench"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Test push notifications from templates in your repo: iOS Simulator, APNs and FCM HTTP v1 in one CLI"
@@ -9,7 +9,7 @@ repository = "https://github.com/saimskywalker/pushbench"
 readme = "README.md"
 keywords = ["push-notifications", "apns", "fcm", "ios-simulator", "firebase"]
 categories = ["command-line-utilities", "development-tools::testing"]
-exclude = [".github/"]
+exclude = [".github/", "doc/images/"]
 
 [dependencies]
 clap = { version = "4.6.9", features = ["derive"] }
